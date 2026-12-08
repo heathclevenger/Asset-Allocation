@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Portfolio Allocation</title>
-    <link rel="stylesheet" href="./styles.css?v=20261028-advisor-shift-buttons-v1" />
+    <link rel="stylesheet" href="./styles.css?v=20261207-view-reorg-v1" />
   </head>
   <body data-view-mode="advisor">
     <div class="shell">
@@ -33,12 +33,11 @@
 
       <div class="nav-row">
         <nav class="tabs" aria-label="Model pages">
-          <button class="tab" data-tab="mvo" data-view-tab="advisor">Portfolio Optimization</button>
-          <button class="tab" data-tab="assets" data-view-tab="advisor">Asset Assumptions</button>
-          <button class="tab" data-tab="profiles" data-view-tab="advisor">Model Constraints</button>
-          <button class="tab" data-tab="overallAllocation" data-view-tab="advisor">Summary</button>
-          <button class="tab active" data-tab="clientPortfolio" data-view-tab="client">Portfolio</button>
-          <button class="tab" data-tab="monteCarlo" data-view-tab="client">Monte Carlo</button>
+          <button class="tab active" data-tab="assets" data-view-tab="all">Asset Assumptions</button>
+          <button class="tab" data-tab="fixed" data-view-tab="all">Asset Allocation</button>
+          <button class="tab" data-tab="profiles" data-view-tab="client">Model Constraints</button>
+          <button class="tab" data-tab="mvo" data-view-tab="client">Portfolio Optimization</button>
+          <button class="tab" data-tab="overallAllocation" data-view-tab="client">Summary</button>
         </nav>
       </div>
 
@@ -133,7 +132,7 @@
           </div>
         </section>
 
-        <section id="assets" class="page">
+        <section id="assets" class="page active">
           <div class="toolbar">
             <div>
               <h2>Asset Assumptions</h2>
@@ -212,89 +211,24 @@
           </div>
         </section>
 
-        <section id="monteCarlo" class="page">
+        <section id="fixed" class="page">
           <div class="toolbar">
             <div>
-              <h2>Monte Carlo</h2>
-              <p>This page shows a hypothetical ten-year range of outcomes based on the selected portfolio. The simulation uses the current return and volatility assumptions from the selected allocation. The percentile paths show weaker, median, and stronger potential outcomes across the simulated return paths.</p>
-            </div>
-            <div class="select-control">
-              <label for="mcProfileSelect">Portfolio</label>
-              <select id="mcProfileSelect"></select>
-            </div>
-            <div class="select-control compact scenario-control">
-              <label for="mcScenarioSeed">Scenario</label>
-              <input id="mcScenarioSeed" type="number" min="1" step="1" value="100" />
+              <h2>Asset Allocation</h2>
+              <p>This page compares four portfolios with exact equity and fixed-income allocations. Each portfolio is optimized for the strongest expected risk and return tradeoff within its required stock and bond mix. Results update automatically when the selected asset assumption year or provider changes.</p>
             </div>
           </div>
           <div class="panel">
-            <div class="panel-title">Hypothetical Return Range</div>
-            <div id="monteCarloChart" class="monte-carlo-chart"><p class="frontier-note">Calculating simulation...</p></div>
-          </div>
-          <div class="panel client-mc-distribution-panel">
-            <div class="panel-header-row">
-              <div class="panel-title">Return Distribution</div>
-              <div class="select-control compact panel-select-control">
-                <label for="mcDistributionProfileSelect">Portfolio</label>
-                <select id="mcDistributionProfileSelect"></select>
-              </div>
-            </div>
-            <div id="monteCarloDistributionChart" class="monte-carlo-chart"><p class="frontier-note">Calculating distribution...</p></div>
-          </div>
-          <div class="panel mc-sub-sleeve-panel">
-            <div class="panel-title">Sub-Sleeve Annual Time-Weighted Return Path</div>
-            <div class="asset-toggle-actions">
-              <button type="button" id="selectAllMcAssets">Select All</button>
-              <button type="button" id="deselectAllMcAssets">Deselect All</button>
-            </div>
-            <div id="monteCarloAssetToggles" class="asset-toggle-grid"></div>
-            <div id="monteCarloAssetsChart" class="monte-carlo-chart"><p class="frontier-note">Calculating simulation...</p></div>
-          </div>
-          <div class="panel mc-sub-sleeve-panel">
-            <div class="panel-title">Sub-Sleeve Five-Year CAGR</div>
-            <div id="monteCarloAssetBarsChart" class="monte-carlo-chart"><p class="frontier-note">Calculating simulation...</p></div>
-          </div>
-        </section>
-
-        <section id="clientPortfolio" class="page active">
-          <div class="toolbar client-portfolio-heading">
-            <div>
-              <h2>Overall Allocation</h2>
-              <p>This page looks only at the broad stock and bond decision. It uses blended equity and fixed income assumptions to estimate the closest mix to each benchmark volatility target. The Market P/E and Monetary Policy settings adjust those benchmark volatility targets higher or lower before the optimizer finds the closest stock and bond mix.</p>
-            </div>
-          </div>
-          <div class="panel">
-            <div class="panel-title">Data Assumptions</div>
-            <div id="clientBenchmarkVolatilityAssumptions" class="benchmark-volatility-strip"></div>
+            <div class="panel-title">Efficient Frontier</div>
+            <div id="fixedFrontierChart" class="frontier-chart"><p class="frontier-note">Calculating fixed portfolios...</p></div>
           </div>
           <div class="panel">
             <div class="panel-title">Allocation Weights</div>
-            <div id="clientAllocationPieCharts" class="overall-allocation-cards"></div>
-          </div>
-          <div class="client-adjustment-row">
-            <div class="overall-adjustment-controls">
-              <div class="select-control compact market-pe-control">
-                <div class="market-pe-label-row">
-                  <label for="clientOverallVolatilityCaseSelect">Market P/E</label>
-                  <button type="button" id="clientTogglePeChart" class="icon-toggle" aria-expanded="false" aria-label="Show Market P/E chart">+</button>
-                </div>
-                <div class="market-pe-row">
-                  <select id="clientOverallVolatilityCaseSelect"></select>
-                </div>
-              </div>
-              <div class="select-control compact">
-                <label for="clientOverallInterestRateSelect">Monetary Policy</label>
-                <select id="clientOverallInterestRateSelect"></select>
-              </div>
-            </div>
-          </div>
-          <div id="clientPeValuationPanel" class="panel pe-valuation-panel collapsed">
-            <div class="panel-title">S&amp;P 500 Valuation Measures</div>
-            <div id="clientPeValuationChart" class="pe-valuation-chart"></div>
+            <div id="fixedAllocationCards" class="overall-allocation-cards fixed-allocation-cards"></div>
           </div>
           <div class="panel">
-            <div class="panel-title">Broad Risk/Return Map</div>
-            <div id="clientFrontierChart" class="frontier-chart"><p class="frontier-note">Calculating broad allocation...</p></div>
+            <div class="panel-title">Sub-Sleeve Weights</div>
+            <div id="fixedSubSleeveCards" class="pie-grid fixed-sleeve-grid"></div>
           </div>
         </section>
 
@@ -305,6 +239,6 @@
         <span>Do Not Distribute</span>
       </footer>
     </div>
-    <script src="./app.js?v=20261028-percentiles-v1"></script>
+    <script src="./app.js?v=20261208-view-reorg-v2"></script>
   </body>
 </html>

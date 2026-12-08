@@ -35,6 +35,7 @@ let showProviderLogoPanel = false;
 let overallFrontierCache = null;
 let clientOverallFrontierCache = null;
 let clientMonteCarloFanCache = null;
+let fixedPortfolioCache = null;
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const escapeHtml = (value) => String(value)
@@ -211,6 +212,7 @@ function applyAssumptionYear(year) {
   overallFrontierCache = null;
   clientOverallFrontierCache = null;
   clientMonteCarloFanCache = null;
+  fixedPortfolioCache = null;
   frontierResult = null;
   mvoDirty = true;
   results = {};
@@ -1979,6 +1981,260 @@ function getOverallSubAssetFrontier() {
   overallFrontierCache = { signature, value };
   return value;
 }
+
+const fixedPortfolioTargets = [
+  { label: "90/10", equityWeight: 0.90 },
+  { label: "80/20", equityWeight: 0.80 },
+  { label: "70/30", equityWeight: 0.70 },
+  { label: "60/40", equityWeight: 0.60 },
+];
+const fixedPortfolioSleeveCap = 0.25;
+
+function projectToFixedMix(values, equityPositions, fixedIncomePositions, equityWeight) {
+  const out = Array(values.length).fill(0);
+  const projectGroup = (positions, target) => {
+    if (!positions.length || target <= 0) return;
+    const normalized = positions.map((position) => values[position] / target);
+    const projected = projectToCappedSimplex(
+      normalized,
+      positions.map(() => fixedPortfolioSleeveCap)
+    );
+    positions.forEach((position, index) => {
+      out[position] = projected[index] * target;
+    });
+  };
+  projectGroup(equityPositions, equityWeight);
+  projectGroup(fixedIncomePositions, 1 - equityWeight);
+  return out;
+}
+
+function optimizeFixedMix(target) {
+  const sourceIndexes = overallEligibleAssetIndexes();
+  const assets = sourceIndexes.map((index) => state.assets[index]);
+  const correlation = sourceIndexes.map((i) => sourceIndexes.map((j) => state.correlation[i][j]));
+  const covariance = covarianceMatrix(assets, correlation);
+  const returns = assets.map((asset) => asset.return);
+  const excessReturns = returns.map((value) => value - 0.031);
+  const equityPositions = assets.map((asset, index) => (asset.category === "Equity" ? index : -1)).filter((index) => index >= 0);
+  const fixedIncomePositions = assets.map((asset, index) => (asset.category === "Fixed Income" ? index : -1)).filter((index) => index >= 0);
+  if (!equityPositions.length || !fixedIncomePositions.length) return null;
+
+  const equal = Array(assets.length).fill(0);
+  equityPositions.forEach((index) => { equal[index] = target.equityWeight / equityPositions.length; });
+  fixedIncomePositions.forEach((index) => { equal[index] = (1 - target.equityWeight) / fixedIncomePositions.length; });
+  const starts = [equal];
+  equityPositions.forEach((equityIndex) => {
+    fixedIncomePositions.forEach((fixedIncomeIndex) => {
+      const start = Array(assets.length).fill(0);
+      start[equityIndex] = target.equityWeight;
+      start[fixedIncomeIndex] = 1 - target.equityWeight;
+      starts.push(start);
+    });
+  });
+
+  const sharpeGradient = (weights) => {
+    const covW = matVec(covariance, weights);
+    const variance = Math.max(weights.reduce((sum, weight, index) => sum + weight * covW[index], 0), 1e-10);
+    const volatility = Math.sqrt(variance);
+    const excessReturn = weights.reduce((sum, weight, index) => sum + weight * excessReturns[index], 0);
+    return excessReturns.map((value, index) => value / volatility - (excessReturn * covW[index]) / Math.pow(volatility, 3));
+  };
+
+  const candidates = starts.map((start) => {
+    let weights = projectToFixedMix(start, equityPositions, fixedIncomePositions, target.equityWeight);
+    for (let iteration = 0; iteration < 150; iteration += 1) {
+      const gradient = sharpeGradient(weights);
+      const rate = 0.08 / Math.sqrt(iteration + 1);
+      weights = projectToFixedMix(
+        weights.map((weight, index) => weight + rate * gradient[index]),
+        equityPositions,
+        fixedIncomePositions,
+        target.equityWeight
+      );
+    }
+    return { weights, stats: portfolioStats(weights, assets, correlation) };
+  });
+
+  const best = candidates.reduce((winner, candidate) => {
+    if (!winner || candidate.stats.sharpe > winner.stats.sharpe + 1e-10) return candidate;
+    if (Math.abs(candidate.stats.sharpe - winner.stats.sharpe) <= 1e-10 && candidate.stats.expectedReturn > winner.stats.expectedReturn) return candidate;
+    return winner;
+  }, null);
+  if (!best) return null;
+
+  const fullWeights = Array(state.assets.length).fill(0);
+  best.weights.forEach((weight, index) => {
+    fullWeights[sourceIndexes[index]] = weight;
+  });
+  return {
+    ...target,
+    fixedIncomeWeight: 1 - target.equityWeight,
+    weights: fullWeights,
+    categoryWeights: categoryWeightsFromWeights(fullWeights),
+    stats: portfolioStats(fullWeights, state.assets, state.correlation),
+  };
+}
+
+function getFixedPortfolioModel() {
+  const sp = benchmarkByName("S&P 500");
+  const agg = benchmarkByName("AGG");
+  const signature = JSON.stringify({
+    assumptions: overallFrontierSignature(),
+    benchmarks: [sp, agg].map((benchmark) => benchmark
+      ? [benchmark.name, benchmark.return, benchmark.volatility]
+      : null),
+    sleeveCap: fixedPortfolioSleeveCap,
+    targets: fixedPortfolioTargets,
+  });
+  if (fixedPortfolioCache?.signature === signature) return fixedPortfolioCache.value;
+  if (!sp || !agg) return null;
+  const frontierSource = getOverallSubAssetFrontier();
+  if (!frontierSource?.frontier?.length) return null;
+  const rows = fixedPortfolioTargets.map(optimizeFixedMix).filter(Boolean);
+  const frontier = frontierSource.frontier;
+  const assetPoints = frontierSource.assetPoints;
+  const blendPoints = Array.from({ length: 11 }, (_, index) => index / 10).map((spWeight) => ({
+    label: spWeight === 0 ? "AGG" : spWeight === 1 ? "S&P 500" : `${Math.round(spWeight * 100)}/${Math.round((1 - spWeight) * 100)}`,
+    ...benchmarkBlendStats(spWeight, sp, agg),
+  }));
+  const value = {
+    rows,
+    sp,
+    agg,
+    blendPoints,
+    frontier,
+    assetPoints,
+  };
+  fixedPortfolioCache = { signature, value };
+  return value;
+}
+
+function renderFixedAllocationCards(rows) {
+  return rows.map((row) => {
+    const items = [
+      { label: "Equity", value: row.equityWeight, color: categoryColor("Equity") },
+      { label: "Fixed Income", value: row.fixedIncomeWeight, color: categoryColor("Fixed Income") },
+    ];
+    let angle = -Math.PI / 2;
+    const slices = items.map((item) => {
+      const nextAngle = angle + item.value * Math.PI * 2;
+      const path = pieSliceMarkup({ ...item, displayPct: wholePct(item.value) }, 1, angle, nextAngle);
+      angle = nextAngle;
+      return path;
+    }).join("");
+    return `<div class="overall-allocation-card fixed-allocation-card" data-fixed-portfolio="${row.label}" data-equity-weight="${row.equityWeight}" data-fixed-income-weight="${row.fixedIncomeWeight}">
+      <h3>${row.label} Portfolio</h3>
+      <div class="overall-card-body">
+        <svg viewBox="0 0 124 124" role="img" aria-label="${row.label} allocation pie chart">
+          ${slices}
+          <circle cx="62" cy="62" r="48" fill="none" stroke="${chartTheme.surface}" stroke-width="1.5"></circle>
+        </svg>
+        <div class="overall-card-legend">
+          ${items.map((item) => `<span><i style="--pie-color:${item.color}"></i>${item.label}<strong>${wholePct(item.value)}</strong></span>`).join("")}
+        </div>
+      </div>
+      <div class="overall-benchmark-note">Compound return: ${pct(row.stats.expectedReturn)}<br />Annualized volatility: ${pct(row.stats.volatility)}<br />Sharpe ratio: ${row.stats.sharpe.toFixed(2)}</div>
+    </div>`;
+  }).join("");
+}
+
+function renderFixedFrontierChart(model) {
+  const chart = document.querySelector("#fixedFrontierChart");
+  if (!chart) return;
+  const width = 860;
+  const height = 430;
+  const pad = { left: 66, right: 36, top: 38, bottom: 62 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+  const plotted = [
+    ...model.frontier.map((point) => ({ x: point.stats.volatility, y: point.stats.expectedReturn })),
+    ...model.blendPoints.map((point) => ({ x: point.volatility, y: point.expectedReturn })),
+    ...model.assetPoints.map((point) => ({ x: point.stats.volatility, y: point.stats.expectedReturn })),
+    ...model.rows.map((row) => ({ x: row.stats.volatility, y: row.stats.expectedReturn })),
+  ];
+  const minVol = Math.min(...plotted.map((point) => point.x));
+  const maxVol = Math.max(...plotted.map((point) => point.x));
+  const minReturn = Math.min(...plotted.map((point) => point.y));
+  const maxReturn = Math.max(...plotted.map((point) => point.y));
+  const xMin = Math.max(0, minVol - (maxVol - minVol) * 0.04);
+  const xMax = maxVol + (maxVol - minVol) * 0.05;
+  const yMin = Math.max(0, minReturn - (maxReturn - minReturn) * 0.12);
+  const yMax = maxReturn + (maxReturn - minReturn) * 0.14;
+  const xScale = (value) => pad.left + ((value - xMin) / Math.max(xMax - xMin, 1e-8)) * plotW;
+  const yScale = (value) => pad.top + (1 - ((value - yMin) / Math.max(yMax - yMin, 1e-8))) * plotH;
+  const xTicks = Array.from({ length: 6 }, (_, i) => xMin + ((xMax - xMin) * i) / 5);
+  const yTicks = Array.from({ length: 6 }, (_, i) => yMin + ((yMax - yMin) * i) / 5);
+  const pathFor = (points) => points.map((point, index) => `${index ? "L" : "M"} ${xScale(point.stats?.volatility ?? point.volatility).toFixed(1)} ${yScale(point.stats?.expectedReturn ?? point.expectedReturn).toFixed(1)}`).join(" ");
+  const frontierPath = pathFor(model.frontier);
+  const blendPath = pathFor(model.blendPoints);
+  const trianglePoints = (x, y, size = 7) => `${x.toFixed(1)},${(y - size).toFixed(1)} ${(x - size).toFixed(1)},${(y + size).toFixed(1)} ${(x + size).toFixed(1)},${(y + size).toFixed(1)}`;
+  const clipId = `fixed-frontier-clip-${Math.abs(seedFromString(overallFrontierSignature(), 1))}`;
+
+  chart.innerHTML = `<div class="frontier-chart-grid">
+    <div class="asset-color-legend side-legend">
+      <div class="legend-heading">Asset Legend</div>
+      ${model.assetPoints.map((point, index) => `<span tabindex="0" role="button" data-frontier-asset="${escapeHtml(point.asset.name)}"><i style="--asset-color:${assetColor(point.asset, state.assets.indexOf(point.asset))}"></i>${point.asset.name}</span>`).join("")}
+    </div>
+    <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Efficient frontier with fixed equity and fixed-income portfolios">
+      <rect x="0" y="0" width="${width}" height="${height}" fill="${chartTheme.surface}"></rect>
+      <defs><clipPath id="${clipId}"><rect x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}"></rect></clipPath></defs>
+      <rect x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}" fill="${chartTheme.plot}" stroke="${chartTheme.border}"></rect>
+      ${yTicks.map((tick) => `<line x1="${pad.left}" y1="${yScale(tick)}" x2="${width - pad.right}" y2="${yScale(tick)}" stroke="${chartTheme.grid}"></line><text x="${pad.left - 12}" y="${yScale(tick) + 4}" text-anchor="end" class="frontier-axis">${pct(tick)}</text>`).join("")}
+      ${xTicks.map((tick) => `<line x1="${xScale(tick)}" y1="${pad.top}" x2="${xScale(tick)}" y2="${height - pad.bottom}" stroke="${chartTheme.gridLight}"></line><text x="${xScale(tick)}" y="${height - 26}" text-anchor="middle" class="frontier-axis">${pct(tick)}</text>`).join("")}
+      <g clip-path="url(#${clipId})">
+        <path d="${frontierPath}" fill="none" stroke="#3d5568" stroke-width="2.4" stroke-linecap="round"></path>
+        <path d="${blendPath}" fill="none" stroke="#b98256" stroke-width="2" stroke-dasharray="5 5" stroke-linecap="round"></path>
+        ${model.assetPoints.map((point) => {
+          const x = xScale(point.stats.volatility);
+          const y = yScale(point.stats.expectedReturn);
+          const colorIndex = state.assets.findIndex((asset) => asset.name === point.asset.name);
+          return `<g class="asset-point" tabindex="0" role="button" data-asset-name="${escapeHtml(point.asset.name)}" data-tooltip-title="${escapeHtml(point.asset.name)}" data-tooltip-body="Return ${pct(point.stats.expectedReturn)} | Vol ${pct(point.stats.volatility)}">
+            <polygon points="${trianglePoints(x, y, 6)}" fill="${assetColor(point.asset, colorIndex)}" stroke="#101820" stroke-width="1.1"></polygon>
+          </g>`;
+        }).join("")}
+        ${model.rows.map((row) => `<g class="selected-point" tabindex="0" role="button" data-tooltip-title="${row.label} Portfolio" data-tooltip-body="Equity ${wholePct(row.equityWeight)} | Fixed Income ${wholePct(row.fixedIncomeWeight)} | Return ${pct(row.stats.expectedReturn)} | Vol ${pct(row.stats.volatility)}">
+          <circle cx="${xScale(row.stats.volatility).toFixed(1)}" cy="${yScale(row.stats.expectedReturn).toFixed(1)}" r="6.4" fill="#00a95a" stroke="#101820" stroke-width="1.8"></circle>
+        </g>`).join("")}
+      </g>
+      <g transform="translate(${pad.left + 4}, 16)">
+        <line x1="0" y1="0" x2="26" y2="0" stroke="#3d5568" stroke-width="2.4"></line><text x="34" y="4" class="frontier-axis">Efficient Frontier</text>
+        <line x1="206" y1="0" x2="232" y2="0" stroke="#b98256" stroke-width="2" stroke-dasharray="5 5"></line><text x="240" y="4" class="frontier-axis">S&amp;P/AGG blend</text>
+        <circle cx="398" cy="0" r="6" fill="#00a95a" stroke="#101820" stroke-width="1.5"></circle><text x="412" y="4" class="frontier-axis">Fixed portfolios</text>
+        <polygon points="548,-7 541,7 555,7" fill="#3d5568" stroke="#101820" stroke-width="1"></polygon><text x="564" y="4" class="frontier-axis">Sub-assets</text>
+      </g>
+      <text x="${width / 2}" y="${height - 6}" text-anchor="middle" class="frontier-axis">Annualized volatility</text>
+      <text x="16" y="${height / 2}" text-anchor="middle" transform="rotate(-90 16 ${height / 2})" class="frontier-axis">Compound return</text>
+    </svg>
+  </div>`;
+}
+
+function renderFixedPortfolios() {
+  const chart = document.querySelector("#fixedFrontierChart");
+  const allocationCards = document.querySelector("#fixedAllocationCards");
+  const sleeveCards = document.querySelector("#fixedSubSleeveCards");
+  if (!chart || !allocationCards || !sleeveCards) return;
+  try {
+    const model = getFixedPortfolioModel();
+    if (!model || model.rows.length !== fixedPortfolioTargets.length) throw new Error("Fixed portfolios could not be calculated from the current assumptions.");
+    renderFixedFrontierChart(model);
+    allocationCards.innerHTML = renderFixedAllocationCards(model.rows);
+    sleeveCards.innerHTML = model.rows.map((row) => renderPieCard(
+      `${row.label} Portfolio`,
+      state.assets.map((asset, index) => ({
+        label: asset.name,
+        value: row.weights[index] || 0,
+        color: assetColor(asset, index),
+      })),
+      { variant: "sleeve" }
+    )).join("");
+  } catch (error) {
+    console.error("Fixed portfolio optimization failed:", error);
+    chart.innerHTML = `<p class="frontier-note">The fixed portfolios could not run. Check that the selected asset assumptions contain valid returns, volatility, and correlation data.</p>`;
+    allocationCards.innerHTML = "";
+    sleeveCards.innerHTML = "";
+  }
+}
+
 function selectedPortfolioAtTargetVolatility(frontier, targetVolatility) {
   const rows = frontier
     .filter((point) => point?.weights && point?.stats)
@@ -3218,7 +3474,7 @@ function renderAll() {
   renderWeights();
   renderFundModels();
   renderMvo();
-  if (viewMode === "client") renderClientPortfolio();
+  if (fixedIsActive()) renderFixedPortfolios();
   if (monteCarloIsActive()) renderMonteCarlo();
 }
 
@@ -3237,11 +3493,10 @@ function activateTab(tabName) {
   const page = document.querySelector(`#${tabName}`);
   if (tab) tab.classList.add("active");
   if (page) page.classList.add("active");
-  if (tabName === "overallAllocation" || tabName === "mvo" || tabName === "monteCarlo") ensureConstrainedResults();
+  if (tabName === "overallAllocation" || tabName === "mvo") ensureConstrainedResults();
   if (tabName === "mvo") refreshMvo();
-  if (tabName === "clientPortfolio") renderClientPortfolio();
+  if (tabName === "fixed") renderFixedPortfolios();
   if (tabName === "overallAllocation") renderOverallAllocation();
-  if (tabName === "monteCarlo") renderMonteCarlo();
 }
 
 function setViewMode(mode) {
@@ -3249,7 +3504,7 @@ function setViewMode(mode) {
   document.body.dataset.viewMode = viewMode;
   const select = document.querySelector("#viewModeSelect");
   if (select) select.value = viewMode;
-  activateTab(viewMode === "client" ? "clientPortfolio" : "mvo");
+  activateTab("assets");
 }
 
 function renderEditableInputs() {
@@ -3389,6 +3644,10 @@ function clientPortfolioIsActive() {
   return document.querySelector("#clientPortfolio")?.classList.contains("active");
 }
 
+function fixedIsActive() {
+  return document.querySelector("#fixed")?.classList.contains("active");
+}
+
 function monteCarloIsActive() {
   return document.querySelector("#monteCarlo")?.classList.contains("active");
 }
@@ -3408,7 +3667,7 @@ function refreshLiveOutputs() {
   renderWeights();
   renderOverallAllocation();
   renderFundModels();
-  renderClientPortfolio();
+  if (fixedIsActive()) renderFixedPortfolios();
   if (mvoIsActive()) refreshMvo();
 }
 
@@ -3693,11 +3952,10 @@ document.addEventListener("click", (event) => {
     document.querySelectorAll(".page").forEach((x) => x.classList.remove("active"));
     tab.classList.add("active");
     document.querySelector(`#${tab.dataset.tab}`).classList.add("active");
-    if (tab.dataset.tab === "overallAllocation" || tab.dataset.tab === "mvo" || tab.dataset.tab === "monteCarlo") ensureConstrainedResults();
+    if (tab.dataset.tab === "overallAllocation" || tab.dataset.tab === "mvo") ensureConstrainedResults();
     if (tab.dataset.tab === "mvo") refreshMvo();
-    if (tab.dataset.tab === "clientPortfolio") renderClientPortfolio();
+    if (tab.dataset.tab === "fixed") renderFixedPortfolios();
     if (tab.dataset.tab === "overallAllocation") renderOverallAllocation();
-    if (tab.dataset.tab === "monteCarlo") renderMonteCarlo();
   }
 
   const dashboardTab = event.target.closest(".dashboard-tab");
@@ -3752,6 +4010,7 @@ async function init() {
     ensureVolatilityModel();
     applyVolatilityCase(selectedVolatilityCase);
     setViewMode(viewMode);
+    runOptimization();
   } catch (error) {
     const message = `Model data did not load: ${error.message}`;
     renderMvoSelectedStatus(selectedMvoProfile, null, "Out of range");
